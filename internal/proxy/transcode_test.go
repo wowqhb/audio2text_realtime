@@ -174,13 +174,13 @@ func startTranscodeMock(t *testing.T, completedOnCommit ...bool) (*httptest.Serv
 
 func startTranscodeProxy(t *testing.T, upstream *httptest.Server, ffmpegBin string) string {
 	t.Helper()
-	h, err := New("ws"+strings.TrimPrefix(upstream.URL, "http"), "real-key", ffmpegBin)
+	h, err := New("ws"+strings.TrimPrefix(upstream.URL, "http"), "real-key", ffmpegBin, DefaultPath)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	proxySrv := httptest.NewServer(h)
 	t.Cleanup(proxySrv.Close)
-	return "ws" + strings.TrimPrefix(proxySrv.URL, "http")
+	return "ws" + strings.TrimPrefix(proxySrv.URL, "http") + DefaultPath
 }
 
 func dialProxyTest(t *testing.T, wsURL string) *websocket.Conn {

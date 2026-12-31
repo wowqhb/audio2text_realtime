@@ -1,5 +1,5 @@
 // testclient 是服务A的端到端流程测试工具：
-// 连接 ws://127.0.0.1:8080，从创建会话开始，依次发送一个或多个音频，
+// 连接 ws://127.0.0.1:8080/doubao/api/v3/speech-to-text/realtime，从创建会话开始，依次发送一个或多个音频，
 // 所有音频都成功识别出文字后才发送 session.close 关闭会话，并按正常退出流程结束。
 // 支持直接发送 WebM/MP3/OGG/WAV 等原始文件字节，由服务A（proxy）用 ffmpeg 转码为 PCM。
 package main
@@ -27,7 +27,7 @@ func (s *stringList) Set(v string) error {
 }
 
 func main() {
-	urlFlag := flag.String("url", "ws://127.0.0.1:8080/", "服务A websocket 地址")
+	urlFlag := flag.String("url", "ws://127.0.0.1:8080/doubao/api/v3/speech-to-text/realtime", "服务A websocket 地址")
 	identity := flag.String("identity", "test-client", "X-Api-Key 身份标识（服务A 转发上游时会替换为配置中的 api_key）")
 	var audioFiles stringList
 	flag.Var(&audioFiles, "audio", "音频文件路径，可重复指定多个（也支持写在命令末尾的位置参数）：WebM/WAV/MP3/OGG/PCM 等；不传则生成静音")

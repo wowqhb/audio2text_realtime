@@ -1,12 +1,13 @@
 # 服务A监听地址，默认 ":8080"
-server:
+websocket:
   listen: ":8080"
+  # 服务A对外提供的 websocket URI，映射到 doubao.realtime.ws_url
+  path: "/doubao/api/v3/speech-to-text/realtime"
   # ffmpeg 路径：客户端上传非 PCM 音频（webm/mp3/ogg/wav 等）时用于转码为 PCM
   ffmpeg: "ffmpeg"
-
-# 火山引擎实时语音识别上游配置
-doubao:
-  realtime:
-    ws_url: "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime"
-    # 上游鉴权 key：转发时自动替换客户端传入的 X-Api-Key
-    api_key: "your-volcengine-api-key"
+  # 火山引擎实时语音识别上游配置
+  doubao:
+    realtime:
+      ws_url: "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime"
+      # 上游鉴权 key：转发时自动替换客户端传入的 X-Api-Key
+      api_key: "your-volcengine-api-key"

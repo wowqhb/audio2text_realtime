@@ -10,15 +10,20 @@ import (
 
 // Config 服务配置。
 type Config struct {
-	Server ServerConfig `yaml:"server"`
-	Doubao DoubaoConfig `yaml:"doubao"`
+	Websocket WebsocketConfig `yaml:"websocket"`
 }
 
-type ServerConfig struct {
+// WebsocketConfig websocket 服务及上游配置。
+type WebsocketConfig struct {
 	// Listen 服务A监听地址，默认 ":8080"。
 	Listen string `yaml:"listen"`
+	// Path 服务A对外提供的 websocket URI，默认 "/doubao/api/v3/speech-to-text/realtime"，
+	// 映射到 doubao.realtime.ws_url。
+	Path string `yaml:"path"`
 	// FFmpeg ffmpeg 可执行文件路径，用于把客户端非 PCM 音频转码为 PCM，默认 "ffmpeg"。
 	FFmpeg string `yaml:"ffmpeg"`
+	// Doubao 火山引擎实时语音识别上游配置。
+	Doubao DoubaoConfig `yaml:"doubao"`
 }
 
 type DoubaoConfig struct {
@@ -53,25 +58,34 @@ func Load(path string) (*Config, error) {
 }
 
 func (c *Config) applyDefaults() {
-	c.Doubao.Realtime.WSURL = strings.TrimSpace(c.Doubao.Realtime.WSURL)
-	c.Doubao.Realtime.APIKey = strings.TrimSpace(c.Doubao.Realtime.APIKey)
-	c.Server.Listen = strings.TrimSpace(c.Server.Listen)
-	if c.Server.Listen == "" {
-		c.Server.Listen = ":8080"
+	w := &c.Websocket
+	w.Doubao.Realtime.WSURL = strings.TrimSpace(w.Doubao.Realtime.WSURL)
+	w.Doubao.Realtime.APIKey = strings.TrimSpace(w.Doubao.Realtime.APIKey)
+	w.Listen = strings.TrimSpace(w.Listen)
+	if w.Listen == "" {
+		w.Listen = ":8080"
 	}
-	c.Server.FFmpeg = strings.TrimSpace(c.Server.FFmpeg)
-	if c.Server.FFmpeg == "" {
-		c.Server.FFmpeg = "ffmpeg"
+	w.Path = strings.TrimSpace(w.Path)
+	if w.Path == "" {
+		w.Path = "/doubao/api/v3/speech-to-text/realtime"
+	}
+	w.FFmpeg = strings.TrimSpace(w.FFmpeg)
+	if w.FFmpeg == "" {
+		w.FFmpeg = "ffmpeg"
 	}
 }
 
 // Validate 校验必填项。
 func (c *Config) Validate() error {
-	if c.Doubao.Realtime.WSURL == "" {
-		return fmt.Errorf("doubao.realtime.ws_url is required")
+	w := c.Websocket
+	if w.Doubao.Realtime.WSURL == "" {
+		return fmt.Errorf("websocket.doubao.realtime.ws_url is required")
 	}
-	if c.Doubao.Realtime.APIKey == "" {
-		return fmt.Errorf("doubao.realtime.api_key is required")
+	if w.Doubao.Realtime.APIKey == "" {
+		return fmt.Errorf("websocket.doubao.realtime.api_key is required")
+	}
+	if !strings.HasPrefix(w.Path, "/") {
+		return fmt.Errorf("websocket.path must start with '/', got %q", w.Path)
 	}
 	return nil
 }

@@ -13,7 +13,8 @@
 - 客户端必须携带 `X-Api-Key: <自定义身份字符串>`，用于识别调用方身份（缺失返回 `401`）。
 - 服务A 连接上游时，自动把 `X-Api-Key` 替换为配置文件中的 `doubao.realtime.api_key`。
 - 其他请求头（如 `X-Api-Resource-Id`、`X-Api-App-Key` 等）、查询参数、子协议（`Sec-WebSocket-Protocol`）、以及双向消息（二进制音频帧 / 文本 JSON 帧）全部透传。
-- 上游地址的路径取自配置的 `ws_url`，客户端连接路径随意；客户端 URL 上的查询参数会追加到上游 URL 的查询参数后。
+- 服务A 只处理配置的 URI `server.path`（默认 `/doubao/api/v3/speech-to-text/realtime`），其他路径返回 `404`；该 URI 映射到配置中的上游 `doubao.realtime.ws_url`（默认 `wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime`）。
+- 客户端 URL 上的查询参数会追加到上游 URL 的查询参数后。
 - 上游握手失败（如 401）时，状态码、响应体和响应头（如 `X-Tt-Logid`）会原样返回给客户端。
 - **音频转码（代理逻辑的一部分）**：客户端 `session.create` 中 `format.type` 为 `pcm` 时完全透传；为其他格式（`webm`/`wav`/`mp3`/`ogg`/`m4a` 等）时，服务A 会按需启动 `ffmpeg` 把客户端 `input_audio_buffer.append` 中的音频解码为 PCM16 单声道（目标采样率为 `session.create` 中的 `rate`），将 `session.create` 改写为 `pcm` 后发给上游，并把解码后的 PCM 按 40ms 一帧、实时节奏发送给上游。客户端只需原样发送音频文件字节。同一会话内每次 `input_audio_buffer.commit` 会结束当前分段（排空已解码 PCM 后转发 commit），后续新音频会自动启动新的 ffmpeg 进程解码，支持一次会话依次上传多个音频文件。
 
@@ -22,14 +23,14 @@
 配置文件默认 `config.yaml`（见 `config.example.yaml`）：
 
 ```yaml
-server:
-  listen: ":8080"
-  ffmpeg: "ffmpeg"   # 客户端上传非 PCM 音频时用于转码，默认 "ffmpeg"
-
-doubao:
-  realtime:
-    ws_url: "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime"
-    api_key: "your-volcengine-api-key"
+websocket:
+  listen: ":8080"                                   # 服务A监听端口
+  path: "/doubao/api/v3/speech-to-text/realtime"    # 服务A对外 URI，映射到下方 ws_url
+  ffmpeg: "ffmpeg"                                  # 客户端上传非 PCM 音频时用于转码，默认 "ffmpeg"
+  doubao:
+    realtime:
+      ws_url: "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime"
+      api_key: "your-volcengine-api-key"
 ```
 
 ## 运行
@@ -59,7 +60,7 @@ header.Set("X-Api-Key", "my-user-id")                 // 自定义身份串
 header.Set("X-Api-Resource-Id", "volc.bigasr.sauc.duration")
 
 conn, _, err := websocket.DefaultDialer.Dial(
-    "ws://127.0.0.1:8080/?model=bigmodel&sample_rate=16000",
+    "ws://127.0.0.1:8080/doubao/api/v3/speech-to-text/realtime?model=bigmodel&sample_rate=16000",
     header,
 )
 ```
@@ -68,7 +69,7 @@ conn, _, err := websocket.DefaultDialer.Dial(
 
 ## 流程测试工具
 
-`cmd/testclient` 连接服务A（默认 `ws://127.0.0.1:8080/`），按实时语音识别协议从创建会话开始，执行**正常退出流程**：
+`cmd/testclient` 连接服务A（默认 `ws://127.0.0.1:8080/doubao/api/v3/speech-to-text/realtime`），按实时语音识别协议从创建会话开始，执行**正常退出流程**：
 
 1. 携带 `X-Api-Key`（自定义身份串）连接服务A，服务A 转发上游时替换为配置中的 `api_key`
 2. 发送 `session.create`，等待 `session.created`
@@ -111,7 +112,7 @@ go run ./cmd/testclient -speed 0 -seconds 1
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `-url` | `ws://127.0.0.1:8080/` | 服务A 地址 |
+| `-url` | `ws://127.0.0.1:8080/doubao/api/v3/speech-to-text/realtime` | 服务A 地址 |
 | `-identity` | `test-client` | 客户端 `X-Api-Key` 身份串 |
 | `-audio` | 空（生成静音） | 音频文件：WebM/WAV/MP3/OGG/M4A/PCM 等，可重复指定多个；也支持命令末尾位置参数；非 PCM 由服务A 转码 |
 | `-format` | 按扩展名推断 | 强制指定所有音频的格式（`webm`/`wav`/`mp3`/`ogg`/`pcm` 等） |

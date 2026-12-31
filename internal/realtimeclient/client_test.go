@@ -198,13 +198,13 @@ func writeJSON(t *testing.T, c *websocket.Conn, v any) {
 
 func startProxy(t *testing.T, upstream *httptest.Server) string {
 	t.Helper()
-	h, err := proxy.New("ws"+strings.TrimPrefix(upstream.URL, "http"), "real-key", "ffmpeg")
+	h, err := proxy.New("ws"+strings.TrimPrefix(upstream.URL, "http"), "real-key", "ffmpeg", proxy.DefaultPath)
 	if err != nil {
 		t.Fatalf("proxy.New: %v", err)
 	}
 	proxySrv := httptest.NewServer(h)
 	t.Cleanup(proxySrv.Close)
-	return "ws" + strings.TrimPrefix(proxySrv.URL, "http")
+	return "ws" + strings.TrimPrefix(proxySrv.URL, "http") + proxy.DefaultPath
 }
 
 func waitState(t *testing.T, fn func() bool) {

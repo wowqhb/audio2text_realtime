@@ -19,13 +19,13 @@ func testServer(t *testing.T, upstream http.HandlerFunc, apiKey string) (*httpte
 	t.Cleanup(upstreamSrv.Close)
 
 	wsURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http")
-	h, err := New(wsURL, apiKey, "ffmpeg")
+	h, err := New(wsURL, apiKey, "ffmpeg", DefaultPath)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	proxySrv := httptest.NewServer(h)
 	t.Cleanup(proxySrv.Close)
-	return proxySrv, "ws" + strings.TrimPrefix(proxySrv.URL, "http")
+	return proxySrv, "ws" + strings.TrimPrefix(proxySrv.URL, "http") + DefaultPath
 }
 
 func TestMissingAPIKey(t *testing.T) {
@@ -35,14 +35,14 @@ func TestMissingAPIKey(t *testing.T) {
 	}))
 	defer upstreamSrv.Close()
 
-	h, err := New("ws"+strings.TrimPrefix(upstreamSrv.URL, "http"), "real-key", "ffmpeg")
+	h, err := New("ws"+strings.TrimPrefix(upstreamSrv.URL, "http"), "real-key", "ffmpeg", DefaultPath)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	proxySrv := httptest.NewServer(h)
 	defer proxySrv.Close()
 
-	wsURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http")
+	wsURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http") + DefaultPath
 	_, resp, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err == nil {
 		t.Fatal("expected dial error")
@@ -101,7 +101,7 @@ func TestProxyPassthroughAndReplaceKey(t *testing.T) {
 	hdr.Set("X-Api-Resource-Id", "volc.bigasr.sauc.duration")
 	hdr.Set("X-Custom", "hello")
 
-	c, resp, err := websocket.DefaultDialer.Dial(wsURL+"/any/path?model=bigmodel&sample_rate=16000", hdr)
+	c, resp, err := websocket.DefaultDialer.Dial(wsURL+"?model=bigmodel&sample_rate=16000", hdr)
 	if err != nil {
 		t.Fatalf("dial proxy: %v (resp=%v)", err, resp)
 	}
@@ -194,7 +194,7 @@ func TestProxyUpstreamHandshakeError(t *testing.T) {
 	}))
 	defer upstreamSrv.Close()
 
-	h, err := New("ws"+strings.TrimPrefix(upstreamSrv.URL, "http"), "real-key", "ffmpeg")
+	h, err := New("ws"+strings.TrimPrefix(upstreamSrv.URL, "http"), "real-key", "ffmpeg", DefaultPath)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -203,7 +203,7 @@ func TestProxyUpstreamHandshakeError(t *testing.T) {
 
 	hdr := http.Header{}
 	hdr.Set("X-Api-Key", "user-carol")
-	_, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(proxySrv.URL, "http"), hdr)
+	_, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(proxySrv.URL, "http")+DefaultPath, hdr)
 	if err == nil {
 		t.Fatal("expected dial error")
 	}
@@ -288,7 +288,7 @@ func TestConfigQueryMerged(t *testing.T) {
 		t.Fatalf("parse: %v", err)
 	}
 	u.RawQuery = "resource_id=abc"
-	h, err := New(u.String(), "real-key", "ffmpeg")
+	h, err := New(u.String(), "real-key", "ffmpeg", DefaultPath)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -297,7 +297,7 @@ func TestConfigQueryMerged(t *testing.T) {
 
 	hdr := http.Header{}
 	hdr.Set("X-Api-Key", "user-eve")
-	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(proxySrv.URL, "http")+"?model=bigmodel", hdr)
+	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(proxySrv.URL, "http")+DefaultPath+"?model=bigmodel", hdr)
 	if err != nil {
 		t.Fatalf("dial proxy: %v", err)
 	}
@@ -310,5 +310,53 @@ func TestConfigQueryMerged(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("upstream did not receive request")
+	}
+}
+
+func TestWrongPathNotFound(t *testing.T) {
+	var upstreamCalled bool
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalled = true
+	}))
+	defer upstreamSrv.Close()
+
+	h, err := New("ws"+strings.TrimPrefix(upstreamSrv.URL, "http"), "real-key", "ffmpeg", DefaultPath)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	proxySrv := httptest.NewServer(h)
+	defer proxySrv.Close()
+
+	hdr := http.Header{}
+	hdr.Set("X-Api-Key", "user-wrongpath")
+	_, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(proxySrv.URL, "http")+"/wrong/path", hdr)
+	if err == nil {
+		t.Fatal("expected dial error")
+	}
+	if resp == nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404, got resp=%v err=%v", resp, err)
+	}
+	if upstreamCalled {
+		t.Fatal("upstream should not be dialed for unknown path")
+	}
+}
+
+func TestCustomLocalPath(t *testing.T) {
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer upstreamSrv.Close()
+
+	h, err := New("ws"+strings.TrimPrefix(upstreamSrv.URL, "http"), "real-key", "ffmpeg", "/custom/path")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	proxySrv := httptest.NewServer(h)
+	defer proxySrv.Close()
+
+	// 默认路径此时应 404
+	hdr := http.Header{}
+	hdr.Set("X-Api-Key", "user-custom")
+	_, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(proxySrv.URL, "http")+DefaultPath, hdr)
+	if err == nil || resp == nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on DefaultPath when custom path configured, resp=%v err=%v", resp, err)
 	}
 }

@@ -24,13 +24,13 @@ func main() {
 		log.Fatalf("load config: %v", err)
 	}
 
-	handler, err := proxy.New(cfg.Doubao.Realtime.WSURL, cfg.Doubao.Realtime.APIKey, cfg.Server.FFmpeg)
+	handler, err := proxy.New(cfg.Websocket.Doubao.Realtime.WSURL, cfg.Websocket.Doubao.Realtime.APIKey, cfg.Websocket.FFmpeg, cfg.Websocket.Path)
 	if err != nil {
 		log.Fatalf("init proxy: %v", err)
 	}
 
 	server := &http.Server{
-		Addr:              cfg.Server.Listen,
+		Addr:              cfg.Websocket.Listen,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -39,7 +39,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("server listening on %s, upstream=%s", cfg.Server.Listen, cfg.Doubao.Realtime.WSURL)
+		log.Printf("server listening on %s, uri=%s -> upstream=%s", cfg.Websocket.Listen, cfg.Websocket.Path, cfg.Websocket.Doubao.Realtime.WSURL)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("listen: %v", err)
 		}

@@ -31,6 +31,9 @@ const (
 	// HeaderAPIKey 客户端身份标识请求头；转发到上游时会被替换为配置中的 api_key。
 	HeaderAPIKey = "X-Api-Key"
 
+	// DefaultPath 服务A默认对外提供的 websocket URI，映射到配置中的上游 ws_url。
+	DefaultPath = "/doubao/api/v3/speech-to-text/realtime"
+
 	dialTimeout = 10 * time.Second
 	writeWait   = 10 * time.Second
 )
@@ -65,6 +68,7 @@ type Handler struct {
 	upstreamURL *url.URL
 	apiKey      string
 	ffmpegBin   string
+	localPath   string
 
 	mu    sync.Mutex
 	conns map[*websocket.Conn]struct{}
@@ -72,8 +76,9 @@ type Handler struct {
 }
 
 // New 创建代理处理器。wsURL 为火山引擎实时语音识别地址，apiKey 为上游鉴权 key，
-// ffmpegBin 为 ffmpeg 可执行文件路径（为空时使用 PATH 中的 "ffmpeg"）。
-func New(wsURL, apiKey, ffmpegBin string) (*Handler, error) {
+// ffmpegBin 为 ffmpeg 可执行文件路径（为空时使用 PATH 中的 "ffmpeg"），
+// localPath 为服务A对外提供 websocket 的 URI（为空时使用 DefaultPath），该 URI 映射到 wsURL。
+func New(wsURL, apiKey, ffmpegBin, localPath string) (*Handler, error) {
 	u, err := url.Parse(strings.TrimSpace(wsURL))
 	if err != nil {
 		return nil, fmt.Errorf("parse upstream ws_url: %w", err)
@@ -90,10 +95,18 @@ func New(wsURL, apiKey, ffmpegBin string) (*Handler, error) {
 	if strings.TrimSpace(ffmpegBin) == "" {
 		ffmpegBin = "ffmpeg"
 	}
+	localPath = strings.TrimSpace(localPath)
+	if localPath == "" {
+		localPath = DefaultPath
+	}
+	if !strings.HasPrefix(localPath, "/") {
+		return nil, fmt.Errorf("local websocket path must start with '/', got %q", localPath)
+	}
 	return &Handler{
 		upstreamURL: u,
 		apiKey:      apiKey,
 		ffmpegBin:   ffmpegBin,
+		localPath:   localPath,
 		conns:       make(map[*websocket.Conn]struct{}),
 	}, nil
 }
@@ -103,6 +116,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 在 hijack 之前计入活跃处理数，避免优雅退出时 Wait 与 Add 竞争
 	h.wg.Add(1)
 	defer h.wg.Done()
+
+	// 只处理配置的 URI，映射到配置中的上游 ws_url
+	if r.URL.Path != h.localPath {
+		log.Printf("proxy: reject %s: unknown path %q (want %q)", r.RemoteAddr, r.URL.Path, h.localPath)
+		http.NotFound(w, r)
+		return
+	}
 
 	if !websocket.IsWebSocketUpgrade(r) {
 		http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)

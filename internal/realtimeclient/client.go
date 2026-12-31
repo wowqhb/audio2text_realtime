@@ -42,7 +42,7 @@ type AudioInput struct {
 
 // Options 一次测试会话的参数。
 type Options struct {
-	// URL 服务A websocket 地址，例如 ws://127.0.0.1:8080/。
+	// URL 服务A websocket 地址，例如 ws://127.0.0.1:8080/doubao/api/v3/speech-to-text/realtime。
 	URL string
 	// Identity 客户端自定义身份串，通过 X-Api-Key 发送给服务A。
 	Identity string
@@ -94,7 +94,7 @@ type Result struct {
 
 func (o *Options) applyDefaults() {
 	if o.URL == "" {
-		o.URL = "ws://127.0.0.1:8080/"
+		o.URL = "ws://127.0.0.1:8080/doubao/api/v3/speech-to-text/realtime"
 	}
 	if o.Identity == "" {
 		o.Identity = "test-client"
