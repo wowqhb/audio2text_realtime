@@ -24,7 +24,9 @@ func main() {
 		log.Fatalf("load config: %v", err)
 	}
 
-	handler, err := proxy.New(cfg.Websocket.Doubao.Realtime.WSURL, cfg.Websocket.Doubao.Realtime.APIKey, cfg.Websocket.FFmpeg, cfg.Websocket.Path)
+	handler, err := proxy.New(cfg.Websocket.Doubao.Realtime.WSURL, cfg.Websocket.Doubao.Realtime.APIKey, cfg.Websocket.FFmpeg, cfg.Websocket.Path, func(token string) bool {
+		return true
+	})
 	if err != nil {
 		log.Fatalf("init proxy: %v", err)
 	}

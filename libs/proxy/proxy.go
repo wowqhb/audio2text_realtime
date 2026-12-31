@@ -83,6 +83,7 @@ type Handler struct {
 	apiKey      string
 	ffmpegBin   string
 	localPath   string
+	funcAuth    func(token string) bool
 
 	mu    sync.Mutex
 	conns map[*websocket.Conn]struct{}
@@ -92,7 +93,7 @@ type Handler struct {
 // New 创建代理处理器。wsURL 为火山引擎实时语音识别地址，apiKey 为上游鉴权 key，
 // ffmpegBin 为 ffmpeg 可执行文件路径（为空时使用 PATH 中的 "ffmpeg"），
 // localPath 为服务A对外提供 websocket 的 URI（为空时使用 DefaultPath），该 URI 映射到 wsURL。
-func New(wsURL, apiKey, ffmpegBin, localPath string) (*Handler, error) {
+func New(wsURL, apiKey, ffmpegBin, localPath string, funcAuth func(token string) bool) (*Handler, error) {
 	u, err := url.Parse(strings.TrimSpace(wsURL))
 	if err != nil {
 		return nil, fmt.Errorf("parse upstream ws_url: %w", err)
@@ -121,6 +122,7 @@ func New(wsURL, apiKey, ffmpegBin, localPath string) (*Handler, error) {
 		apiKey:      apiKey,
 		ffmpegBin:   ffmpegBin,
 		localPath:   localPath,
+		funcAuth:    funcAuth,
 		conns:       make(map[*websocket.Conn]struct{}),
 	}, nil
 }
@@ -155,6 +157,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if identity == "" {
 		log.Printf("proxy: reject %s: missing %s", r.RemoteAddr, HeaderAPIKey)
 		http.Error(w, fmt.Sprintf("missing %s header", HeaderAPIKey), http.StatusUnauthorized)
+		return
+	}
+
+	if !h.funcAuth(identity) {
+		log.Printf("proxy: reject %s: invalid %s", r.RemoteAddr, HeaderAPIKey)
+		http.Error(w, fmt.Sprintf("invalid %s", HeaderAPIKey), http.StatusUnauthorized)
 		return
 	}
 
