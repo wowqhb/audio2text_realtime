@@ -67,9 +67,17 @@ type transcoder struct {
 	stdout     io.ReadCloser
 	upstream   *wsConn
 	identity   string
+	ffmpegBin  string
 	rate       int
 	frameBytes int
 	stderr     *limitedBuffer
+
+	// spool 把本段音频同步落盘为临时文件：moov 在文件尾部的 m4a/mp4 等需要随机访问的容器
+	// 通过不可回跳的 pipe 交给 ffmpeg 时会解码失败（partial file），此时用该文件作为输入重试。
+	spool      *os.File
+	spoolPath  string
+	inputBytes int
+	emitted    int // 已转发给上游的 PCM 字节数，仅由 pump 协程写入，Finish 在 done 关闭后读取
 
 	stop     chan struct{}
 	done     chan struct{}
@@ -135,31 +143,46 @@ func (h *Handler) parseTranscodeConfig(createJSON []byte) (*transcodeConfig, []b
 	return &transcodeConfig{format: formatType, rate: rate}, rewritten, nil
 }
 
+func transcodeFFmpegArgs(rate int, input string) []string {
+	return []string{
+		"-v", "error",
+		"-nostdin",
+		"-i", input,
+		"-vn",
+		"-f", "s16le",
+		"-acodec", "pcm_s16le",
+		"-ac", "1",
+		"-ar", strconv.Itoa(rate),
+		"pipe:1",
+	}
+}
+
 // newTranscoder 为一个新的音频分段启动 ffmpeg 进程。
 func (h *Handler) newTranscoder(identity string, cfg *transcodeConfig, upstream *wsConn) (*transcoder, error) {
 	ffmpegBin := h.ffmpegBin
 	if ffmpegBin == "" {
 		ffmpegBin = "ffmpeg"
 	}
-	args := []string{
-		"-v", "error",
-		"-nostdin",
-		"-i", "pipe:0",
-		"-vn",
-		"-f", "s16le",
-		"-acodec", "pcm_s16le",
-		"-ac", "1",
-		"-ar", strconv.Itoa(cfg.rate),
-		"pipe:1",
+	spool, err := os.CreateTemp("", "audio2text-segment-*")
+	if err != nil {
+		return nil, fmt.Errorf("create transcode spool: %w", err)
 	}
-	cmd := exec.Command(ffmpegBin, args...)
+	spoolPath := spool.Name()
+	cleanup := func() {
+		_ = spool.Close()
+		_ = os.Remove(spoolPath)
+	}
+
+	cmd := exec.Command(ffmpegBin, transcodeFFmpegArgs(cfg.rate, "pipe:0")...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		cleanup()
 		return nil, fmt.Errorf("ffmpeg stdin pipe: %w", err)
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
+		cleanup()
 		return nil, fmt.Errorf("ffmpeg stdout pipe: %w", err)
 	}
 	stderr := &limitedBuffer{limit: maxFFmpegStderr}
@@ -167,6 +190,7 @@ func (h *Handler) newTranscoder(identity string, cfg *transcodeConfig, upstream 
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
+		cleanup()
 		return nil, fmt.Errorf("start ffmpeg (%s): %w", ffmpegBin, err)
 	}
 
@@ -182,9 +206,12 @@ func (h *Handler) newTranscoder(identity string, cfg *transcodeConfig, upstream 
 		stdout:     stdout,
 		upstream:   upstream,
 		identity:   identity,
+		ffmpegBin:  ffmpegBin,
 		rate:       cfg.rate,
 		frameBytes: frameBytes,
 		stderr:     stderr,
+		spool:      spool,
+		spoolPath:  spoolPath,
 		stop:       make(chan struct{}),
 		done:       make(chan struct{}),
 	}
@@ -214,17 +241,40 @@ func decodeRate(v any) int {
 	return 0
 }
 
-// WriteInput 把客户端上传的压缩音频字节写入 ffmpeg stdin。
+// WriteInput 把客户端上传的压缩音频字节写入 ffmpeg stdin，同时写入临时文件备份。
 func (t *transcoder) WriteInput(data []byte) error {
 	if len(data) == 0 {
 		return nil
+	}
+	if t.spool != nil {
+		if _, err := t.spool.Write(data); err != nil {
+			log.Printf("proxy: transcode spool write failed identity=%q: %v", t.identity, err)
+			_ = t.spool.Close()
+			t.spool = nil
+			_ = os.Remove(t.spoolPath)
+			t.spoolPath = ""
+		} else {
+			t.inputBytes += len(data)
+		}
 	}
 	_, err := t.stdin.Write(data)
 	return err
 }
 
+func (t *transcoder) cleanupSpool() {
+	if t.spool != nil {
+		_ = t.spool.Close()
+		t.spool = nil
+	}
+	if t.spoolPath != "" {
+		_ = os.Remove(t.spoolPath)
+		t.spoolPath = ""
+	}
+}
+
 // Finish 关闭 ffmpeg stdin，等待剩余 PCM 全部按节奏发送给上游后返回。
 func (t *transcoder) Finish() error {
+	defer t.cleanupSpool()
 	_ = t.stdin.Close()
 	<-t.done
 	if pumpErr := t.getErr(); pumpErr != nil {
@@ -236,15 +286,82 @@ func (t *transcoder) Finish() error {
 		return pumpErr
 	}
 	waitErr := t.waitProcess()
+	stderrMsg := t.stderr.String()
+	// moov 位于文件尾部的 m4a/mp4 等输入无法在不可回跳的 pipe 上解码：
+	// ffmpeg 读取 moov 后回跳读取 mdat 失败，仅输出 "partial file" 且不产出任何 PCM。
+	// 此时用 spool 的完整文件作为输入重试。
+	if t.inputBytes > 0 && t.emitted == 0 && strings.Contains(stderrMsg, "partial file") {
+		log.Printf("proxy: transcode pipe decode failed (partial file), retry from spooled file identity=%q", t.identity)
+		return t.finishFromSpool()
+	}
 	if waitErr != nil {
-		msg := t.stderr.String()
+		if stderrMsg != "" {
+			return fmt.Errorf("ffmpeg exited: %w: %s", waitErr, stderrMsg)
+		}
+		return fmt.Errorf("ffmpeg exited: %w", waitErr)
+	}
+	if stderrMsg != "" {
+		log.Printf("proxy: ffmpeg stderr identity=%q: %s", t.identity, stderrMsg)
+	}
+	return nil
+}
+
+// finishFromSpool 以落盘的完整音频文件作为 ffmpeg 输入重新解码（可随机访问，支持 moov 在文件尾部）。
+func (t *transcoder) finishFromSpool() error {
+	if t.spoolPath == "" {
+		return errors.New("transcode spool file unavailable")
+	}
+	if t.spool != nil {
+		if err := t.spool.Close(); err != nil {
+			return fmt.Errorf("close transcode spool: %w", err)
+		}
+		t.spool = nil
+	}
+
+	cmd := exec.Command(t.ffmpegBin, transcodeFFmpegArgs(t.rate, t.spoolPath)...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("ffmpeg stdout pipe: %w", err)
+	}
+	stderr := &limitedBuffer{limit: maxFFmpegStderr}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		_ = stdout.Close()
+		return fmt.Errorf("start ffmpeg from file (%s): %w", t.ffmpegBin, err)
+	}
+
+	rt := &transcoder{
+		cmd:        cmd,
+		stdout:     stdout,
+		upstream:   t.upstream,
+		identity:   t.identity,
+		ffmpegBin:  t.ffmpegBin,
+		rate:       t.rate,
+		frameBytes: t.frameBytes,
+		stderr:     stderr,
+		stop:       t.stop,
+		done:       make(chan struct{}),
+	}
+	go rt.pump()
+
+	<-rt.done
+	if pumpErr := rt.getErr(); pumpErr != nil {
+		if rt.cmd.Process != nil {
+			_ = rt.cmd.Process.Kill()
+		}
+		_ = rt.waitProcess()
+		return pumpErr
+	}
+	waitErr := rt.waitProcess()
+	msg := stderr.String()
+	if waitErr != nil {
 		if msg != "" {
 			return fmt.Errorf("ffmpeg exited: %w: %s", waitErr, msg)
 		}
 		return fmt.Errorf("ffmpeg exited: %w", waitErr)
 	}
-	if msg := t.stderr.String(); msg != "" {
-		log.Printf("proxy: ffmpeg stderr identity=%q: %s", t.identity, msg)
+	if msg != "" {
+		log.Printf("proxy: ffmpeg stderr identity=%q: %s", rt.identity, msg)
 	}
 	return nil
 }
@@ -258,6 +375,7 @@ func (t *transcoder) Abort() {
 	}
 	<-t.done
 	_ = t.waitProcess()
+	t.cleanupSpool()
 }
 
 func (t *transcoder) waitProcess() error {
@@ -319,6 +437,7 @@ func (t *transcoder) pump() {
 		if err := t.upstream.writeMessage(websocket.TextMessage, data); err != nil {
 			return fmt.Errorf("write upstream: %w", err)
 		}
+		t.emitted += len(chunk)
 		return nil
 	}
 

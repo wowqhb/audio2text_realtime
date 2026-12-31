@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -553,5 +554,69 @@ func TestMultiAudioClientTranscodeIntegration(t *testing.T) {
 		if st.orders[i] != "input_audio_buffer.append" {
 			t.Fatalf("between commits expect appends only, got %v", st.orders)
 		}
+	}
+}
+
+// TestTranscodeM4AMoovAtEnd 验证 moov 位于文件尾部的 m4a（非 faststart、超过 ffmpeg avio 缓冲）
+// 无法通过不可回跳的 pipe 解码时，代理会用落盘的临时文件重试并正常转出 PCM。
+func TestTranscodeM4AMoovAtEnd(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	dir := t.TempDir()
+	rawPath := filepath.Join(dir, "noise.rgb")
+	jpgPath := filepath.Join(dir, "cover.jpg")
+	m4aPath := filepath.Join(dir, "cover.m4a")
+
+	// 用随机噪声图片作为封面，使 m4a 足够大（> ffmpeg 内部缓冲，约 64KB），
+	// 从而复现 pipe 输入时 ffmpeg 报 "partial file" 且不产出 PCM 的场景。
+	const w, h = 320, 240
+	raw := make([]byte, w*h*3)
+	if _, err := rand.New(rand.NewSource(1)).Read(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rawPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runFF := func(args ...string) {
+		cmd := exec.Command(ffmpeg, append([]string{"-v", "error", "-y"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Skipf("cannot generate m4a fixture with ffmpeg: %v: %s", err, out)
+		}
+	}
+	runFF("-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "320x240", "-i", rawPath,
+		"-frames:v", "1", "-c:v", "mjpeg", "-q:v", "1", jpgPath)
+	runFF("-f", "lavfi", "-i", "sine=frequency=440:duration=0.3", "-i", jpgPath,
+		"-map", "0:a", "-map", "1:v", "-frames:v", "1",
+		"-c:a", "aac", "-b:a", "64k", "-c:v", "copy", "-disposition:v", "attached_pic", m4aPath)
+
+	m4a, err := os.ReadFile(m4aPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m4a) < 64*1024 {
+		t.Skipf("generated m4a too small (%d bytes) to exercise pipe partial file", len(m4a))
+	}
+
+	upstream, mock := startTranscodeMock(t)
+	wsURL := startTranscodeProxy(t, upstream, ffmpeg)
+	c := dialProxyTest(t, wsURL)
+
+	sendText(t, c, createEventJSON("m4a", 16000))
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, _, err := c.ReadMessage(); err != nil {
+		t.Fatalf("read session.created: %v", err)
+	}
+	_ = c.SetReadDeadline(time.Time{})
+
+	sendAudioChunks(t, c, m4a, 4096)
+	sendText(t, c, map[string]any{"type": "session.close", "event_id": "evt_close_1"})
+	readUntilClosed(t, c, 5*time.Second)
+
+	st := waitMock(t, mock, func(s mockSnapshot) bool { return s.closed })
+	// 0.3s * 16000Hz * 2B ≈ 9600 字节
+	if st.audioBytes < 8000 || st.audioBytes > 11000 {
+		t.Fatalf("upstream pcm bytes = %d, want ~9600", st.audioBytes)
 	}
 }
