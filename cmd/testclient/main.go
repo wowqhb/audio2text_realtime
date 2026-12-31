@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/wowqhb/audio2text_realtime/internal/realtimeclient"
+	"github.com/wowqhb/audio2text_realtime/libs/realtimeclient"
 )
 
 type stringList []string

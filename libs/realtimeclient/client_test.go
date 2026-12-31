@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/wowqhb/audio2text_realtime/internal/proxy"
+	"github.com/wowqhb/audio2text_realtime/libs/proxy"
 )
 
 type mockState struct {

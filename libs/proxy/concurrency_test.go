@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/wowqhb/audio2text_realtime/internal/realtimeclient"
+	"github.com/wowqhb/audio2text_realtime/libs/realtimeclient"
 )
 
 // TestConcurrentClientsIsolation 验证多个客户端同时连接时互不干扰：

@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/wowqhb/audio2text_realtime/internal/realtimeclient"
+	"github.com/wowqhb/audio2text_realtime/libs/realtimeclient"
 )
 
 func buildWAV(channels, bits uint16, rate uint32, pcm []byte) []byte {
