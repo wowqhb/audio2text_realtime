@@ -282,6 +282,12 @@ func (t *transcoder) getErr() error {
 // pump 从 ffmpeg stdout 读取 PCM，切成 40ms 帧并按实时节奏发送给上游。
 func (t *transcoder) pump() {
 	defer close(t.done)
+	defer recoverPanic("transcoder pump", func(r any) {
+		t.setErr(fmt.Errorf("panic in transcoder pump: %v", r))
+		if t.cmd.Process != nil {
+			_ = t.cmd.Process.Kill()
+		}
+	})
 
 	buf := make([]byte, t.frameBytes)
 	filled := 0

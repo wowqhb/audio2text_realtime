@@ -20,12 +20,26 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
+
+// recoverPanic 用作 defer，捕获 panic 并记录堆栈，执行可选清理逻辑，
+// 避免单个连接/连接的转发协程 panic 导致整个 websocket 服务进程崩溃。
+func recoverPanic(where string, cleanup func(r any)) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	log.Printf("proxy: PANIC recovered in %s: %v\n%s", where, r, debug.Stack())
+	if cleanup != nil {
+		cleanup(r)
+	}
+}
 
 const (
 	// HeaderAPIKey 客户端身份标识请求头；转发到上游时会被替换为配置中的 api_key。
@@ -117,6 +131,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.wg.Add(1)
 	defer h.wg.Done()
 
+	// 兜底捕获处理器内的 panic：未升级前返回 500，已升级的连接由下方 defer 关闭
+	upgraded := false
+	defer recoverPanic("proxy handler", func(any) {
+		if !upgraded {
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+		}
+	})
+
 	// 只处理配置的 URI，映射到配置中的上游 ws_url
 	if r.URL.Path != h.localPath {
 		log.Printf("proxy: reject %s: unknown path %q (want %q)", r.RemoteAddr, r.URL.Path, h.localPath)
@@ -199,12 +221,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	upgraded = true
 	h.track(client, upstream)
+	defer func() {
+		_ = client.Close()
+		_ = upstream.Close()
+		h.untrack(client, upstream)
+	}()
+
 	log.Printf("proxy: connected identity=%q remote=%s upstream=%s%s", identity, r.RemoteAddr, target.Host, target.RequestURI())
 
 	relay(h, identity, client, upstream)
 
-	h.untrack(client, upstream)
 	log.Printf("proxy: closed identity=%q remote=%s", identity, r.RemoteAddr)
 }
 
@@ -273,6 +301,7 @@ func (h *Handler) CloseAll() {
 func (h *Handler) Wait(ctx context.Context) bool {
 	done := make(chan struct{})
 	go func() {
+		defer recoverPanic("wait connections", nil)
 		h.wg.Wait()
 		close(done)
 	}()
@@ -319,10 +348,18 @@ func relay(h *Handler, identity string, client, upstream *websocket.Conn) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		defer recoverPanic("relay upstream->client", func(any) {
+			_ = client.Close()
+			_ = upstream.Close()
+		})
 		pipe("upstream->client", uw, cw)
 	}()
 	go func() {
 		defer wg.Done()
+		defer recoverPanic("relay client->upstream", func(any) {
+			_ = client.Close()
+			_ = upstream.Close()
+		})
 		pipeClientToUpstream(h, identity, cw, uw)
 	}()
 	wg.Wait()
