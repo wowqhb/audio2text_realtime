@@ -1,0 +1,404 @@
+package realtimeclient
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/wowqhb/audio2text_realtime/internal/proxy"
+)
+
+type mockState struct {
+	mu         sync.Mutex
+	apiKey     string
+	rawCreate  string
+	events     []string
+	audioBytes int
+	commits    int
+	closes     int
+	closeCode  int
+}
+
+func (s *mockState) record(ev string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events = append(s.events, ev)
+}
+
+type mockBehavior struct {
+	rejectCreate bool // 返回 error 事件
+	failSession  bool // 返回 session.failed 事件
+	omitClosed   bool // 收到 session.close 后不返回 session.closed
+	upstreamKey  string
+}
+
+func newMockUpstream(t *testing.T, beh mockBehavior) (*httptest.Server, *mockState) {
+	t.Helper()
+	if beh.upstreamKey == "" {
+		beh.upstreamKey = "real-key"
+	}
+	state := &mockState{}
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		state.mu.Lock()
+		state.apiKey = r.Header.Get("X-Api-Key")
+		state.mu.Unlock()
+		if r.Header.Get("X-Api-Key") != beh.upstreamKey {
+			http.Error(w, "bad api key", http.StatusUnauthorized)
+			return
+		}
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+
+		for {
+			mt, data, err := c.ReadMessage()
+			if err != nil {
+				var ce *websocket.CloseError
+				if asCloseError(err, &ce) {
+					state.mu.Lock()
+					state.closeCode = ce.Code
+					state.mu.Unlock()
+				}
+				return
+			}
+			if mt != websocket.TextMessage {
+				t.Errorf("upstream got non-text message type=%d", mt)
+				return
+			}
+			var env struct {
+				Type    string `json:"type"`
+				EventID string `json:"event_id"`
+				Audio   string `json:"audio"`
+			}
+			if err := json.Unmarshal(data, &env); err != nil {
+				t.Errorf("upstream invalid json: %v", err)
+				return
+			}
+			state.record(env.Type)
+
+			switch env.Type {
+			case "session.create":
+				state.mu.Lock()
+				state.rawCreate = string(data)
+				state.mu.Unlock()
+				switch {
+				case beh.rejectCreate:
+					writeJSON(t, c, map[string]any{
+						"type": "error", "event_id": "evt_err",
+						"error": map[string]any{
+							"type": "invalid_request_error", "code": "invalid_value",
+							"message": "bad model", "param": "model",
+						},
+					})
+				case beh.failSession:
+					writeJSON(t, c, map[string]any{
+						"type": "session.failed", "event_id": "evt_failed",
+						"error": map[string]any{
+							"type": "server_error", "code": "internal_error", "message": "boom",
+						},
+					})
+				default:
+					writeJSON(t, c, map[string]any{
+						"type": "session.created", "event_id": "evt_created",
+						"session": map[string]any{"id": "sess-1"},
+					})
+				}
+			case "input_audio_buffer.append":
+				audio, err := base64.StdEncoding.DecodeString(env.Audio)
+				if err != nil {
+					t.Errorf("invalid base64 audio: %v", err)
+					return
+				}
+				state.mu.Lock()
+				state.audioBytes += len(audio)
+				first := state.audioBytes == len(audio)
+				state.mu.Unlock()
+				if first {
+					writeJSON(t, c, map[string]any{
+						"type":     "conversation.item.input_audio_transcription.partial",
+						"event_id": "evt_partial", "item_id": "item-1", "content_index": 0,
+						"partial_transcript": "测",
+					})
+				}
+			case "input_audio_buffer.commit":
+				state.mu.Lock()
+				state.commits++
+				state.mu.Unlock()
+			case "session.close":
+				state.mu.Lock()
+				state.closes++
+				state.mu.Unlock()
+				writeJSON(t, c, map[string]any{
+					"type":     "conversation.item.input_audio_transcription.completed",
+					"event_id": "evt_completed", "item_id": "item-1", "content_index": 0,
+					"transcript": "测试文本",
+				})
+				if !beh.omitClosed {
+					writeJSON(t, c, map[string]any{
+						"type": "session.closed", "event_id": "evt_closed",
+					})
+				}
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, state
+}
+
+func asCloseError(err error, target **websocket.CloseError) bool {
+	ce, ok := err.(*websocket.CloseError)
+	if ok {
+		*target = ce
+	}
+	return ok
+}
+
+func writeJSON(t *testing.T, c *websocket.Conn, v any) {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Errorf("marshal: %v", err)
+		return
+	}
+	_ = c.WriteMessage(websocket.TextMessage, data)
+}
+
+func startProxy(t *testing.T, upstream *httptest.Server) string {
+	t.Helper()
+	h, err := proxy.New("ws"+strings.TrimPrefix(upstream.URL, "http"), "real-key", "ffmpeg")
+	if err != nil {
+		t.Fatalf("proxy.New: %v", err)
+	}
+	proxySrv := httptest.NewServer(h)
+	t.Cleanup(proxySrv.Close)
+	return "ws" + strings.TrimPrefix(proxySrv.URL, "http")
+}
+
+func waitState(t *testing.T, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !fn() {
+		if time.Now().After(deadline) {
+			t.Fatal("timeout waiting for mock upstream state")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRunVADNormalFlow(t *testing.T) {
+	upstream, state := newMockUpstream(t, mockBehavior{})
+	wsURL := startProxy(t, upstream)
+
+	audio := make([]byte, 3200) // 16000Hz * 2B * 20ms = 640B/包 => 5 包
+	res, err := Run(context.Background(), Options{
+		URL:           wsURL,
+		Identity:      "user-alice",
+		Audio:         audio,
+		ChunkMs:       20,
+		Speed:         0,
+		Timeout:       5 * time.Second,
+		TurnDetection: "vad",
+		Logf:          t.Logf,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if res.SessionID != "sess-1" {
+		t.Errorf("SessionID = %q, want sess-1", res.SessionID)
+	}
+	if len(res.Transcripts) != 1 || res.Transcripts[0] != "测试文本" {
+		t.Errorf("Transcripts = %v", res.Transcripts)
+	}
+	if res.AudioBytes != len(audio) || res.ChunksSent != 5 {
+		t.Errorf("AudioBytes=%d ChunksSent=%d", res.AudioBytes, res.ChunksSent)
+	}
+
+	waitState(t, func() bool {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return state.closeCode != 0
+	})
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.apiKey != "real-key" {
+		t.Errorf("upstream X-Api-Key = %q, want real-key", state.apiKey)
+	}
+	if state.audioBytes != len(audio) {
+		t.Errorf("upstream audio bytes = %d, want %d", state.audioBytes, len(audio))
+	}
+	if state.closes != 1 {
+		t.Errorf("upstream session.close count = %d, want 1", state.closes)
+	}
+	if state.closeCode != websocket.CloseNormalClosure {
+		t.Errorf("client websocket close code = %d, want 1000", state.closeCode)
+	}
+	if !strings.Contains(state.rawCreate, `"turn_detection":{"type":"server_vad","silence_duration_ms":800}`) {
+		t.Errorf("session.create missing server_vad turn_detection: %s", state.rawCreate)
+	}
+	if !strings.Contains(state.rawCreate, `"model":"seed-asr-realtime-2.5-261225"`) {
+		t.Errorf("session.create missing model: %s", state.rawCreate)
+	}
+	wantEvents := []string{"session.create", "input_audio_buffer.append", "input_audio_buffer.append",
+		"input_audio_buffer.append", "input_audio_buffer.append", "input_audio_buffer.append", "session.close"}
+	if strings.Join(state.events, ",") != strings.Join(wantEvents, ",") {
+		t.Errorf("upstream event order = %v, want %v", state.events, wantEvents)
+	}
+}
+
+func TestRunManualCommitFlow(t *testing.T) {
+	upstream, state := newMockUpstream(t, mockBehavior{})
+	wsURL := startProxy(t, upstream)
+
+	_, err := Run(context.Background(), Options{
+		URL:           wsURL,
+		Identity:      "user-bob",
+		Audio:         make([]byte, 1280), // 2 包
+		ChunkMs:       20,
+		Speed:         0,
+		Timeout:       5 * time.Second,
+		TurnDetection: "manual",
+		ManualCommit:  true,
+		Logf:          t.Logf,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	waitState(t, func() bool {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return state.closeCode != 0
+	})
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.commits != 1 {
+		t.Errorf("commit count = %d, want 1", state.commits)
+	}
+	if strings.Contains(state.rawCreate, "turn_detection") {
+		t.Errorf("manual mode should omit turn_detection: %s", state.rawCreate)
+	}
+	wantEvents := []string{"session.create", "input_audio_buffer.append", "input_audio_buffer.append",
+		"input_audio_buffer.commit", "session.close"}
+	if strings.Join(state.events, ",") != strings.Join(wantEvents, ",") {
+		t.Errorf("upstream event order = %v, want %v", state.events, wantEvents)
+	}
+}
+
+func TestRunCreateRejected(t *testing.T) {
+	upstream, _ := newMockUpstream(t, mockBehavior{rejectCreate: true})
+	wsURL := startProxy(t, upstream)
+
+	_, err := Run(context.Background(), Options{
+		URL:      wsURL,
+		Identity: "user-carol",
+		Audio:    make([]byte, 640),
+		ChunkMs:  20,
+		Speed:    0,
+		Timeout:  2 * time.Second,
+		Logf:     t.Logf,
+	})
+	if err == nil || !strings.Contains(err.Error(), "bad model") {
+		t.Fatalf("expected create rejection error containing 'bad model', got %v", err)
+	}
+}
+
+func TestRunSessionFailed(t *testing.T) {
+	upstream, _ := newMockUpstream(t, mockBehavior{failSession: true})
+	wsURL := startProxy(t, upstream)
+
+	_, err := Run(context.Background(), Options{
+		URL:      wsURL,
+		Identity: "user-dave",
+		Audio:    make([]byte, 640),
+		ChunkMs:  20,
+		Speed:    0,
+		Timeout:  2 * time.Second,
+		Logf:     t.Logf,
+	})
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("expected session failed error containing 'boom', got %v", err)
+	}
+}
+
+func TestRunTimeoutWaitingClosed(t *testing.T) {
+	upstream, _ := newMockUpstream(t, mockBehavior{omitClosed: true})
+	wsURL := startProxy(t, upstream)
+
+	_, err := Run(context.Background(), Options{
+		URL:      wsURL,
+		Identity: "user-eve",
+		Audio:    make([]byte, 640),
+		ChunkMs:  20,
+		Speed:    0,
+		Timeout:  300 * time.Millisecond,
+		Logf:     t.Logf,
+	})
+	if err == nil || !strings.Contains(err.Error(), "timeout waiting for session.closed") {
+		t.Fatalf("expected timeout error, got %v", err)
+	}
+}
+
+func TestRunNonPCMFormatSendsRawBytes(t *testing.T) {
+	// 直连模拟上游（不经过代理），只验证客户端行为
+	upstream, state := newMockUpstream(t, mockBehavior{upstreamKey: "user-frank"})
+	wsURL := "ws" + strings.TrimPrefix(upstream.URL, "http")
+
+	// 非 pcm 格式：客户端原样发送文件字节（长度可为奇数），由服务A转码
+	audio := []byte("fake-webm-bytes-odd-length!")
+	_, err := Run(context.Background(), Options{
+		URL:      wsURL,
+		Identity: "user-frank",
+		Format:   "webm",
+		Audio:    audio,
+		Speed:    0,
+		Timeout:  5 * time.Second,
+		Logf:     t.Logf,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	waitState(t, func() bool {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return state.closeCode != 0
+	})
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if !strings.Contains(state.rawCreate, `"format":{"type":"webm","rate":16000}`) {
+		t.Errorf("session.create should keep format webm: %s", state.rawCreate)
+	}
+	if state.audioBytes != len(audio) {
+		t.Errorf("upstream got %d audio bytes, want %d", state.audioBytes, len(audio))
+	}
+}
+
+func TestFormatFromPath(t *testing.T) {
+	cases := map[string]string{
+		"a.webm": "webm",
+		"a.WAV":  "wav",
+		"a.mp3":  "mp3",
+		"a.ogg":  "ogg",
+		"a.m4a":  "m4a",
+		"a.pcm":  "pcm",
+		"a.raw":  "pcm",
+		"a.bin":  "pcm",
+	}
+	for path, want := range cases {
+		if got := FormatFromPath(path); got != want {
+			t.Errorf("FormatFromPath(%q) = %q, want %q", path, got, want)
+		}
+	}
+}
