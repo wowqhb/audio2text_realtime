@@ -564,3 +564,35 @@ func TestFormatFromPath(t *testing.T) {
 		}
 	}
 }
+
+func TestRunRejectsOutOfRangeRateAndChunk(t *testing.T) {
+	cases := []struct {
+		name    string
+		opts    Options
+		wantErr string
+	}{
+		{
+			name:    "huge rate",
+			opts:    Options{URL: "ws://127.0.0.1:1/", Rate: 1 << 30, Inputs: []AudioInput{{Audio: make([]byte, 2)}}, Timeout: time.Second},
+			wantErr: "invalid rate",
+		},
+		{
+			name:    "negative rate",
+			opts:    Options{URL: "ws://127.0.0.1:1/", Rate: -1, Inputs: []AudioInput{{Audio: make([]byte, 2)}}, Timeout: time.Second},
+			wantErr: "invalid rate",
+		},
+		{
+			name:    "huge chunk-ms",
+			opts:    Options{URL: "ws://127.0.0.1:1/", ChunkMs: 1 << 30, Inputs: []AudioInput{{Audio: make([]byte, 2)}}, Timeout: time.Second},
+			wantErr: "invalid chunk-ms",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Run(context.Background(), tc.opts)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}

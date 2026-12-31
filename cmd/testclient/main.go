@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"os/signal"
 	"strings"
@@ -49,6 +50,9 @@ func main() {
 	audioFiles = append(audioFiles, flag.Args()...)
 
 	rateVal := *rate
+	if rateVal <= 0 || rateVal > 192000 {
+		log.Fatalf("rate must be in range 1..192000, got %d", rateVal)
+	}
 	var inputs []realtimeclient.AudioInput
 	if len(audioFiles) > 0 {
 		for i, path := range audioFiles {
@@ -64,16 +68,18 @@ func main() {
 				format = realtimeclient.FormatFromPath(path)
 			}
 			inputs = append(inputs, realtimeclient.AudioInput{
-				Name:   fmt.Sprintf("%s", path),
+				Name:   path,
 				Format: format,
 				Audio:  raw,
 			})
 			log.Printf("AUDIO %d/%d file=%s format=%s bytes=%d rate=%d", i+1, len(audioFiles), path, format, len(raw), rateVal)
 		}
 	} else {
-		if *seconds <= 0 {
-			log.Fatalf("seconds must be > 0")
+		const maxSilenceSeconds = 300.0
+		if math.IsNaN(*seconds) || math.IsInf(*seconds, 0) || *seconds <= 0 || *seconds > maxSilenceSeconds {
+			log.Fatalf("seconds must be in range (0, %.0f], got %v", maxSilenceSeconds, *seconds)
 		}
+		// rateVal 已限制在 1..192000，seconds 已限制在 (0, 300]，不会溢出 int 或生成过大的切片
 		audio := make([]byte, int(float64(rateVal)*2**seconds))
 		inputs = append(inputs, realtimeclient.AudioInput{
 			Name:   "silence",

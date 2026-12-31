@@ -215,8 +215,11 @@ func (h *Handler) writeUpstreamError(w http.ResponseWriter, resp *http.Response,
 		return
 	}
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	resp.Body.Close()
+	var body []byte
+	if resp.Body != nil {
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+	}
 	log.Printf("proxy: upstream handshake failed identity=%q status=%d err=%v body=%s",
 		identity, resp.StatusCode, err, strings.TrimSpace(string(body)))
 
@@ -228,7 +231,11 @@ func (h *Handler) writeUpstreamError(w http.ResponseWriter, resp *http.Response,
 			w.Header().Add(name, v)
 		}
 	}
-	w.WriteHeader(resp.StatusCode)
+	status := resp.StatusCode
+	if status < 100 || status > 999 {
+		status = http.StatusBadGateway
+	}
+	w.WriteHeader(status)
 	_, _ = w.Write(body)
 }
 

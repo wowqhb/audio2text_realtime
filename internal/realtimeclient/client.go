@@ -27,6 +27,10 @@ import (
 const (
 	headerAPIKey = "X-Api-Key"
 	writeWait    = 5 * time.Second
+
+	// 防止异常参数导致分片长度计算溢出（进而产生负数切片下标 panic）
+	maxRate    = 192000
+	maxChunkMs = 60000
 )
 
 // AudioInput 单个待识别音频。
@@ -147,11 +151,11 @@ func (o *Options) validate() error {
 	if o.Mode != "transcribe" && o.Mode != "smart" {
 		return fmt.Errorf("invalid mode %q, want transcribe or smart", o.Mode)
 	}
-	if o.Rate <= 0 {
-		return fmt.Errorf("invalid rate %d", o.Rate)
+	if o.Rate <= 0 || o.Rate > maxRate {
+		return fmt.Errorf("invalid rate %d (want 1..%d)", o.Rate, maxRate)
 	}
-	if o.ChunkMs <= 0 {
-		return fmt.Errorf("invalid chunk-ms %d", o.ChunkMs)
+	if o.ChunkMs <= 0 || o.ChunkMs > maxChunkMs {
+		return fmt.Errorf("invalid chunk-ms %d (want 1..%d)", o.ChunkMs, maxChunkMs)
 	}
 	if len(o.Inputs) == 0 {
 		return fmt.Errorf("no audio input provided")

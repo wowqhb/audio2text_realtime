@@ -72,15 +72,15 @@ go run ./cmd/testclient -h
 | `-identity` | `test-client` | 客户端 `X-Api-Key` 身份串（服务A 日志中用于识别调用方） |
 | `-audio` | 空（生成静音） | 音频文件路径，可重复指定多个；也支持写在命令末尾的位置参数 |
 | `-format` | 按扩展名推断 | 强制指定所有音频格式（`webm`/`wav`/`mp3`/`ogg`/`pcm` 等） |
-| `-rate` | `16000` | 采样率：PCM 实际采样率 / 服务A 转码输出目标采样率 / 生成静音采样率 |
-| `-seconds` | `2.0` | 未指定任何音频时生成的静音时长（秒） |
+| `-rate` | `16000` | 采样率（范围 1~192000）：PCM 实际采样率 / 服务A 转码输出目标采样率 / 生成静音采样率 |
+| `-seconds` | `2.0` | 未指定任何音频时生成的静音时长（秒，范围 (0, 300]） |
 | `-model` | `seed-asr-realtime-2.5-261225` | 识别模型 |
 | `-delay` | `high` | 延迟档位 `low` / `medium` / `high` |
 | `-mode` | `transcribe` | 识别模式 `transcribe` / `smart` |
 | `-turn-detection` | `vad` | 分句模式 `vad` / `manual`；多音频时自动切到 `manual` |
 | `-silence-ms` | `800` | VAD 静音分句时长（毫秒） |
 | `-manual-commit` | `true` | 单音频 `manual` 模式下，`session.close` 前是否发送 commit |
-| `-chunk-ms` | `40` | PCM 每包时长（毫秒，建议 20~100）；非 PCM 由服务A 固定按 40ms PCM 帧转发 |
+| `-chunk-ms` | `40` | PCM 每包时长（毫秒，范围 1~60000，建议 20~100）；非 PCM 由服务A 固定按 40ms PCM 帧转发 |
 | `-speed` | `1.0` | PCM 发送速率倍率：`1`=实时，`0`=不限速（非 PCM 由服务A 控制节奏） |
 | `-timeout` | `30s` | 握手及等待 `session.created` / 每个音频识别结果 / `session.closed` 的超时 |
 

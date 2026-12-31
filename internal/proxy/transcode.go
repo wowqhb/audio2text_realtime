@@ -159,11 +159,14 @@ func (h *Handler) newTranscoder(identity string, cfg *transcodeConfig, upstream 
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		return nil, fmt.Errorf("ffmpeg stdout pipe: %w", err)
 	}
 	stderr := &limitedBuffer{limit: maxFFmpegStderr}
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
 		return nil, fmt.Errorf("start ffmpeg (%s): %w", ffmpegBin, err)
 	}
 
