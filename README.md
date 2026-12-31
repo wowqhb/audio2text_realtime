@@ -4,6 +4,11 @@
 
 服务A：一个 websocket 中转服务，把客户端连接到火山引擎实时语音识别（websocket）。
 
+## 文档
+
+- [服务器端构建与启动指南](docs/server.md)
+- [测试程序构建与运行指南](docs/testclient.md)
+
 ## 工作方式
 
 ```
@@ -11,9 +16,9 @@
 ```
 
 - 客户端必须携带 `X-Api-Key: <自定义身份字符串>`，用于识别调用方身份（缺失返回 `401`）。
-- 服务A 连接上游时，自动把 `X-Api-Key` 替换为配置文件中的 `doubao.realtime.api_key`。
+- 服务A 连接上游时，自动把 `X-Api-Key` 替换为配置文件中的 `websocket.doubao.realtime.api_key`。
 - 其他请求头（如 `X-Api-Resource-Id`、`X-Api-App-Key` 等）、查询参数、子协议（`Sec-WebSocket-Protocol`）、以及双向消息（二进制音频帧 / 文本 JSON 帧）全部透传。
-- 服务A 只处理配置的 URI `server.path`（默认 `/doubao/api/v3/speech-to-text/realtime`），其他路径返回 `404`；该 URI 映射到配置中的上游 `doubao.realtime.ws_url`（默认 `wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime`）。
+- 服务A 只处理配置的 URI `websocket.path`（默认 `/doubao/api/v3/speech-to-text/realtime`），其他路径返回 `404`；该 URI 映射到配置中的上游 `websocket.doubao.realtime.ws_url`（默认 `wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime`）。
 - 客户端 URL 上的查询参数会追加到上游 URL 的查询参数后。
 - 上游握手失败（如 401）时，状态码、响应体和响应头（如 `X-Tt-Logid`）会原样返回给客户端。
 - **音频转码（代理逻辑的一部分）**：客户端 `session.create` 中 `format.type` 为 `pcm` 时完全透传；为其他格式（`webm`/`wav`/`mp3`/`ogg`/`m4a` 等）时，服务A 会按需启动 `ffmpeg` 把客户端 `input_audio_buffer.append` 中的音频解码为 PCM16 单声道（目标采样率为 `session.create` 中的 `rate`），将 `session.create` 改写为 `pcm` 后发给上游，并把解码后的 PCM 按 40ms 一帧、实时节奏发送给上游。客户端只需原样发送音频文件字节。同一会话内每次 `input_audio_buffer.commit` 会结束当前分段（排空已解码 PCM 后转发 commit），后续新音频会自动启动新的 ffmpeg 进程解码，支持一次会话依次上传多个音频文件。
