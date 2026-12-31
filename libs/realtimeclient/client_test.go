@@ -198,7 +198,9 @@ func writeJSON(t *testing.T, c *websocket.Conn, v any) {
 
 func startProxy(t *testing.T, upstream *httptest.Server) string {
 	t.Helper()
-	h, err := proxy.New("ws"+strings.TrimPrefix(upstream.URL, "http"), "real-key", "ffmpeg", proxy.DefaultPath)
+	h, err := proxy.New("ws"+strings.TrimPrefix(upstream.URL, "http"), "real-key", "ffmpeg", proxy.DefaultPath, func(token string) bool {
+		return true
+	})
 	if err != nil {
 		t.Fatalf("proxy.New: %v", err)
 	}
@@ -275,8 +277,10 @@ func TestRunVADNormalFlow(t *testing.T) {
 	if !strings.Contains(state.rawCreate, `"model":"seed-asr-realtime-2.5-261225"`) {
 		t.Errorf("session.create missing model: %s", state.rawCreate)
 	}
-	wantEvents := []string{"session.create", "input_audio_buffer.append", "input_audio_buffer.append",
-		"input_audio_buffer.append", "input_audio_buffer.append", "input_audio_buffer.append", "session.close"}
+	wantEvents := []string{
+		"session.create", "input_audio_buffer.append", "input_audio_buffer.append",
+		"input_audio_buffer.append", "input_audio_buffer.append", "input_audio_buffer.append", "session.close",
+	}
 	if strings.Join(state.events, ",") != strings.Join(wantEvents, ",") {
 		t.Errorf("upstream event order = %v, want %v", state.events, wantEvents)
 	}
@@ -314,8 +318,10 @@ func TestRunManualCommitFlow(t *testing.T) {
 	if strings.Contains(state.rawCreate, "turn_detection") {
 		t.Errorf("manual mode should omit turn_detection: %s", state.rawCreate)
 	}
-	wantEvents := []string{"session.create", "input_audio_buffer.append", "input_audio_buffer.append",
-		"input_audio_buffer.commit", "session.close"}
+	wantEvents := []string{
+		"session.create", "input_audio_buffer.append", "input_audio_buffer.append",
+		"input_audio_buffer.commit", "session.close",
+	}
 	if strings.Join(state.events, ",") != strings.Join(wantEvents, ",") {
 		t.Errorf("upstream event order = %v, want %v", state.events, wantEvents)
 	}
@@ -462,8 +468,10 @@ func TestRunMultiInputsCommitBarrierAndClose(t *testing.T) {
 	if strings.Contains(state.rawCreate, "turn_detection") {
 		t.Errorf("multi-audio manual mode should omit turn_detection: %s", state.rawCreate)
 	}
-	wantEvents := []string{"session.create", "input_audio_buffer.append", "input_audio_buffer.append",
-		"input_audio_buffer.commit", "input_audio_buffer.append", "input_audio_buffer.commit", "session.close"}
+	wantEvents := []string{
+		"session.create", "input_audio_buffer.append", "input_audio_buffer.append",
+		"input_audio_buffer.commit", "input_audio_buffer.append", "input_audio_buffer.commit", "session.close",
+	}
 	if strings.Join(state.events, ",") != strings.Join(wantEvents, ",") {
 		t.Errorf("upstream event order = %v, want %v", state.events, wantEvents)
 	}

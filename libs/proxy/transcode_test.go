@@ -174,7 +174,9 @@ func startTranscodeMock(t *testing.T, completedOnCommit ...bool) (*httptest.Serv
 
 func startTranscodeProxy(t *testing.T, upstream *httptest.Server, ffmpegBin string) string {
 	t.Helper()
-	h, err := New("ws"+strings.TrimPrefix(upstream.URL, "http"), "real-key", ffmpegBin, DefaultPath)
+	h, err := New("ws"+strings.TrimPrefix(upstream.URL, "http"), "real-key", ffmpegBin, DefaultPath, func(token string) bool {
+		return true
+	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

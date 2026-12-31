@@ -19,7 +19,9 @@ func testServer(t *testing.T, upstream http.HandlerFunc, apiKey string) (*httpte
 	t.Cleanup(upstreamSrv.Close)
 
 	wsURL := "ws" + strings.TrimPrefix(upstreamSrv.URL, "http")
-	h, err := New(wsURL, apiKey, "ffmpeg", DefaultPath)
+	h, err := New(wsURL, apiKey, "ffmpeg", DefaultPath, func(token string) bool {
+		return true
+	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -35,7 +37,9 @@ func TestMissingAPIKey(t *testing.T) {
 	}))
 	defer upstreamSrv.Close()
 
-	h, err := New("ws"+strings.TrimPrefix(upstreamSrv.URL, "http"), "real-key", "ffmpeg", DefaultPath)
+	h, err := New("ws"+strings.TrimPrefix(upstreamSrv.URL, "http"), "real-key", "ffmpeg", DefaultPath, func(token string) bool {
+		return true
+	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -194,7 +198,9 @@ func TestProxyUpstreamHandshakeError(t *testing.T) {
 	}))
 	defer upstreamSrv.Close()
 
-	h, err := New("ws"+strings.TrimPrefix(upstreamSrv.URL, "http"), "real-key", "ffmpeg", DefaultPath)
+	h, err := New("ws"+strings.TrimPrefix(upstreamSrv.URL, "http"), "real-key", "ffmpeg", DefaultPath, func(token string) bool {
+		return true
+	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -288,7 +294,9 @@ func TestConfigQueryMerged(t *testing.T) {
 		t.Fatalf("parse: %v", err)
 	}
 	u.RawQuery = "resource_id=abc"
-	h, err := New(u.String(), "real-key", "ffmpeg", DefaultPath)
+	h, err := New(u.String(), "real-key", "ffmpeg", DefaultPath, func(token string) bool {
+		return true
+	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -320,7 +328,9 @@ func TestWrongPathNotFound(t *testing.T) {
 	}))
 	defer upstreamSrv.Close()
 
-	h, err := New("ws"+strings.TrimPrefix(upstreamSrv.URL, "http"), "real-key", "ffmpeg", DefaultPath)
+	h, err := New("ws"+strings.TrimPrefix(upstreamSrv.URL, "http"), "real-key", "ffmpeg", DefaultPath, func(token string) bool {
+		return true
+	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -345,7 +355,9 @@ func TestCustomLocalPath(t *testing.T) {
 	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer upstreamSrv.Close()
 
-	h, err := New("ws"+strings.TrimPrefix(upstreamSrv.URL, "http"), "real-key", "ffmpeg", "/custom/path")
+	h, err := New("ws"+strings.TrimPrefix(upstreamSrv.URL, "http"), "real-key", "ffmpeg", "/custom/path", func(token string) bool {
+		return true
+	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
