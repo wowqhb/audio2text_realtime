@@ -337,7 +337,8 @@ func pipeClientToUpstream(h *Handler, identity string, client, upstream *wsConn)
 	defer client.close()
 
 	var tr *transcoder
-	transcodeDone := false
+	var tcfg *transcodeConfig
+	sessionClosed := false
 	defer func() {
 		if tr != nil {
 			tr.Abort()
@@ -396,28 +397,37 @@ func pipeClientToUpstream(h *Handler, identity string, client, upstream *wsConn)
 				tr.Abort()
 				tr = nil
 			}
-			transcodeDone = false
-			newTr, rewritten, err := h.startTranscoder(identity, data, upstream)
+			sessionClosed = false
+			newCfg, rewritten, err := h.parseTranscodeConfig(data)
 			if err != nil {
 				log.Printf("proxy: transcode setup failed identity=%q: %v", identity, err)
 				failAndClose(err.Error())
 				return
 			}
-			tr = newTr
+			tcfg = newCfg
 			if !writeUpstream(websocket.TextMessage, rewritten) {
 				return
 			}
 
 		case "input_audio_buffer.append":
-			if tr == nil {
-				if transcodeDone {
-					sendProxyError(client, "transcode_error", "audio uploaded after transcode finished (commit/session.close)")
-					continue
-				}
+			if tcfg == nil {
 				if !writeUpstream(websocket.TextMessage, data) {
 					return
 				}
 				continue
+			}
+			if sessionClosed {
+				sendProxyError(client, "transcode_error", "audio uploaded after session.close")
+				continue
+			}
+			if tr == nil {
+				newTr, err := h.newTranscoder(identity, tcfg, upstream)
+				if err != nil {
+					log.Printf("proxy: transcode start failed identity=%q: %v", identity, err)
+					failAndClose(err.Error())
+					return
+				}
+				tr = newTr
 			}
 			raw, err := base64.StdEncoding.DecodeString(env.Audio)
 			if err != nil {
@@ -431,15 +441,15 @@ func pipeClientToUpstream(h *Handler, identity string, client, upstream *wsConn)
 			}
 
 		case "input_audio_buffer.commit":
-			// 手动分句提交前必须先把已解码的 PCM 全部发给上游，
-			// 因此对转码中的会话以关闭 ffmpeg 输入并排空的方式结束转码。
+			// 手动分句提交前必须先把当前分段已解码的 PCM 全部发给上游；
+			// 结束后保留 tcfg，协议上后续的新音频（下一段/下一个文件）会启动新的 ffmpeg 进程。
 			if tr != nil {
 				if err := tr.Finish(); err != nil {
 					log.Printf("proxy: transcode finish failed identity=%q: %v", identity, err)
-					sendProxyError(client, "transcode_error", err.Error())
+					failAndClose("transcode audio: " + err.Error())
+					return
 				}
 				tr = nil
-				transcodeDone = true
 			}
 			if !writeUpstream(websocket.TextMessage, data) {
 				return
@@ -449,11 +459,12 @@ func pipeClientToUpstream(h *Handler, identity string, client, upstream *wsConn)
 			if tr != nil {
 				if err := tr.Finish(); err != nil {
 					log.Printf("proxy: transcode finish failed identity=%q: %v", identity, err)
-					sendProxyError(client, "transcode_error", err.Error())
+					failAndClose("transcode audio: " + err.Error())
+					return
 				}
 				tr = nil
-				transcodeDone = true
 			}
+			sessionClosed = true
 			if !writeUpstream(websocket.TextMessage, data) {
 				return
 			}

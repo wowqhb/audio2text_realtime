@@ -52,7 +52,14 @@ func (b *limitedBuffer) String() string {
 	return strings.TrimSpace(b.buf.String())
 }
 
-// transcoder 负责把一个会话内客户端发送的非 PCM 音频（WebM/MP3/OGG/WAV 等）
+// transcodeConfig 是会话级别的转码配置（由 session.create 决定）。
+// 同一会话内每次 commit（分段）后的新音频会按该配置启动新的 ffmpeg 进程。
+type transcodeConfig struct {
+	format string
+	rate   int
+}
+
+// transcoder 负责把一个分段内客户端发送的非 PCM 音频（WebM/MP3/OGG/WAV 等）
 // 通过 ffmpeg 解码为 PCM16 单声道，并按实时节奏包装成 input_audio_buffer.append 事件发给上游。
 type transcoder struct {
 	cmd        *exec.Cmd
@@ -74,10 +81,13 @@ type transcoder struct {
 	err   error
 }
 
-// startTranscoder 解析客户端的 session.create：
+// parseTranscodeConfig 解析客户端的 session.create：
 //   - 若音频格式为 pcm（或无法识别格式），返回 (nil, 原消息, nil)，走纯透传；
-//   - 否则启动 ffmpeg 转码，并返回改写为 pcm 格式后的 session.create。
-func (h *Handler) startTranscoder(identity string, createJSON []byte, upstream *wsConn) (*transcoder, []byte, error) {
+//   - 否则返回会话级转码配置，并返回改写为 pcm 格式后的 session.create。
+//
+// 这里不启动 ffmpeg，所有音频真正到达（append）时再按需启动，支持同一会话内
+// commit 分段后的多段音频各自用独立的 ffmpeg 进程解码。
+func (h *Handler) parseTranscodeConfig(createJSON []byte) (*transcodeConfig, []byte, error) {
 	var root map[string]any
 	dec := json.NewDecoder(bytes.NewReader(createJSON))
 	dec.UseNumber()
@@ -111,6 +121,26 @@ func (h *Handler) startTranscoder(identity string, createJSON []byte, upstream *
 	if ffmpegBin == "" {
 		ffmpegBin = "ffmpeg"
 	}
+	if _, err := exec.LookPath(ffmpegBin); err != nil {
+		return nil, createJSON, fmt.Errorf("ffmpeg not available (%s): %w", ffmpegBin, err)
+	}
+
+	// 改写 session.create：上游看到的是 PCM16 单声道音频
+	format["type"] = "pcm"
+	format["rate"] = rate
+	rewritten, err := json.Marshal(root)
+	if err != nil {
+		return nil, createJSON, fmt.Errorf("rewrite session.create: %w", err)
+	}
+	return &transcodeConfig{format: formatType, rate: rate}, rewritten, nil
+}
+
+// newTranscoder 为一个新的音频分段启动 ffmpeg 进程。
+func (h *Handler) newTranscoder(identity string, cfg *transcodeConfig, upstream *wsConn) (*transcoder, error) {
+	ffmpegBin := h.ffmpegBin
+	if ffmpegBin == "" {
+		ffmpegBin = "ffmpeg"
+	}
 	args := []string{
 		"-v", "error",
 		"-nostdin",
@@ -119,35 +149,25 @@ func (h *Handler) startTranscoder(identity string, createJSON []byte, upstream *
 		"-f", "s16le",
 		"-acodec", "pcm_s16le",
 		"-ac", "1",
-		"-ar", strconv.Itoa(rate),
+		"-ar", strconv.Itoa(cfg.rate),
 		"pipe:1",
 	}
 	cmd := exec.Command(ffmpegBin, args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, createJSON, fmt.Errorf("ffmpeg stdin pipe: %w", err)
+		return nil, fmt.Errorf("ffmpeg stdin pipe: %w", err)
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, createJSON, fmt.Errorf("ffmpeg stdout pipe: %w", err)
+		return nil, fmt.Errorf("ffmpeg stdout pipe: %w", err)
 	}
 	stderr := &limitedBuffer{limit: maxFFmpegStderr}
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
-		return nil, createJSON, fmt.Errorf("start ffmpeg (%s): %w", ffmpegBin, err)
+		return nil, fmt.Errorf("start ffmpeg (%s): %w", ffmpegBin, err)
 	}
 
-	// 改写 session.create：上游看到的是 PCM16 单声道音频
-	format["type"] = "pcm"
-	format["rate"] = rate
-	rewritten, err := json.Marshal(root)
-	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return nil, createJSON, fmt.Errorf("rewrite session.create: %w", err)
-	}
-
-	frameBytes := rate * 2 * transcodeChunkMs / 1000
+	frameBytes := cfg.rate * 2 * transcodeChunkMs / 1000
 	if frameBytes < 2 {
 		frameBytes = 2
 	}
@@ -159,7 +179,7 @@ func (h *Handler) startTranscoder(identity string, createJSON []byte, upstream *
 		stdout:     stdout,
 		upstream:   upstream,
 		identity:   identity,
-		rate:       rate,
+		rate:       cfg.rate,
 		frameBytes: frameBytes,
 		stderr:     stderr,
 		stop:       make(chan struct{}),
@@ -168,8 +188,8 @@ func (h *Handler) startTranscoder(identity string, createJSON []byte, upstream *
 	go t.pump()
 
 	log.Printf("proxy: transcode start identity=%q input_format=%s output=pcm rate=%d",
-		identity, formatType, rate)
-	return t, rewritten, nil
+		identity, cfg.format, cfg.rate)
+	return t, nil
 }
 
 func decodeRate(v any) int {

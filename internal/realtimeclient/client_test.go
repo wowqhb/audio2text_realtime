@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -33,10 +34,13 @@ func (s *mockState) record(ev string) {
 }
 
 type mockBehavior struct {
-	rejectCreate bool // 返回 error 事件
-	failSession  bool // 返回 session.failed 事件
-	omitClosed   bool // 收到 session.close 后不返回 session.closed
-	upstreamKey  string
+	rejectCreate          bool // 返回 error 事件
+	failSession           bool // 返回 session.failed 事件
+	omitClosed            bool // 收到 session.close 后不返回 session.closed
+	upstreamKey           string
+	completedOnCommit     bool // 收到 commit 时返回 completed 识别结果（多音频分段流程）
+	omitCompletedCommit   int  // 第 N 次 commit（1-based）不返回 completed，用于模拟失败/超时
+	emptyTranscriptCommit int  // 第 N 次 commit（1-based）返回空 transcript
 }
 
 func newMockUpstream(t *testing.T, beh mockBehavior) (*httptest.Server, *mockState) {
@@ -134,16 +138,34 @@ func newMockUpstream(t *testing.T, beh mockBehavior) (*httptest.Server, *mockSta
 			case "input_audio_buffer.commit":
 				state.mu.Lock()
 				state.commits++
+				n := state.commits
 				state.mu.Unlock()
+				if beh.completedOnCommit {
+					if beh.omitCompletedCommit == n {
+						continue
+					}
+					transcript := fmt.Sprintf("text-%d", n)
+					if beh.emptyTranscriptCommit == n {
+						transcript = ""
+					}
+					writeJSON(t, c, map[string]any{
+						"type":     "conversation.item.input_audio_transcription.completed",
+						"event_id": fmt.Sprintf("evt_completed_%d", n),
+						"item_id":  fmt.Sprintf("item-%d", n), "content_index": 0,
+						"transcript": transcript,
+					})
+				}
 			case "session.close":
 				state.mu.Lock()
 				state.closes++
 				state.mu.Unlock()
-				writeJSON(t, c, map[string]any{
-					"type":     "conversation.item.input_audio_transcription.completed",
-					"event_id": "evt_completed", "item_id": "item-1", "content_index": 0,
-					"transcript": "测试文本",
-				})
+				if !beh.completedOnCommit {
+					writeJSON(t, c, map[string]any{
+						"type":     "conversation.item.input_audio_transcription.completed",
+						"event_id": "evt_completed", "item_id": "item-1", "content_index": 0,
+						"transcript": "测试文本",
+					})
+				}
 				if !beh.omitClosed {
 					writeJSON(t, c, map[string]any{
 						"type": "session.closed", "event_id": "evt_closed",
@@ -204,7 +226,7 @@ func TestRunVADNormalFlow(t *testing.T) {
 	res, err := Run(context.Background(), Options{
 		URL:           wsURL,
 		Identity:      "user-alice",
-		Audio:         audio,
+		Inputs:        []AudioInput{{Audio: audio}},
 		ChunkMs:       20,
 		Speed:         0,
 		Timeout:       5 * time.Second,
@@ -220,6 +242,9 @@ func TestRunVADNormalFlow(t *testing.T) {
 	}
 	if len(res.Transcripts) != 1 || res.Transcripts[0] != "测试文本" {
 		t.Errorf("Transcripts = %v", res.Transcripts)
+	}
+	if len(res.Inputs) != 1 || len(res.Inputs[0].Transcripts) != 1 || res.Inputs[0].Transcripts[0] != "测试文本" {
+		t.Errorf("Inputs = %+v", res.Inputs)
 	}
 	if res.AudioBytes != len(audio) || res.ChunksSent != 5 {
 		t.Errorf("AudioBytes=%d ChunksSent=%d", res.AudioBytes, res.ChunksSent)
@@ -264,7 +289,7 @@ func TestRunManualCommitFlow(t *testing.T) {
 	_, err := Run(context.Background(), Options{
 		URL:           wsURL,
 		Identity:      "user-bob",
-		Audio:         make([]byte, 1280), // 2 包
+		Inputs:        []AudioInput{{Audio: make([]byte, 1280)}}, // 2 包
 		ChunkMs:       20,
 		Speed:         0,
 		Timeout:       5 * time.Second,
@@ -303,7 +328,7 @@ func TestRunCreateRejected(t *testing.T) {
 	_, err := Run(context.Background(), Options{
 		URL:      wsURL,
 		Identity: "user-carol",
-		Audio:    make([]byte, 640),
+		Inputs:   []AudioInput{{Audio: make([]byte, 640)}},
 		ChunkMs:  20,
 		Speed:    0,
 		Timeout:  2 * time.Second,
@@ -321,7 +346,7 @@ func TestRunSessionFailed(t *testing.T) {
 	_, err := Run(context.Background(), Options{
 		URL:      wsURL,
 		Identity: "user-dave",
-		Audio:    make([]byte, 640),
+		Inputs:   []AudioInput{{Audio: make([]byte, 640)}},
 		ChunkMs:  20,
 		Speed:    0,
 		Timeout:  2 * time.Second,
@@ -339,7 +364,7 @@ func TestRunTimeoutWaitingClosed(t *testing.T) {
 	_, err := Run(context.Background(), Options{
 		URL:      wsURL,
 		Identity: "user-eve",
-		Audio:    make([]byte, 640),
+		Inputs:   []AudioInput{{Audio: make([]byte, 640)}},
 		ChunkMs:  20,
 		Speed:    0,
 		Timeout:  300 * time.Millisecond,
@@ -360,8 +385,7 @@ func TestRunNonPCMFormatSendsRawBytes(t *testing.T) {
 	_, err := Run(context.Background(), Options{
 		URL:      wsURL,
 		Identity: "user-frank",
-		Format:   "webm",
-		Audio:    audio,
+		Inputs:   []AudioInput{{Format: "webm", Audio: audio}},
 		Speed:    0,
 		Timeout:  5 * time.Second,
 		Logf:     t.Logf,
@@ -382,6 +406,144 @@ func TestRunNonPCMFormatSendsRawBytes(t *testing.T) {
 	}
 	if state.audioBytes != len(audio) {
 		t.Errorf("upstream got %d audio bytes, want %d", state.audioBytes, len(audio))
+	}
+}
+
+func TestRunMultiInputsCommitBarrierAndClose(t *testing.T) {
+	upstream, state := newMockUpstream(t, mockBehavior{completedOnCommit: true})
+	wsURL := startProxy(t, upstream)
+
+	res, err := Run(context.Background(), Options{
+		URL:           wsURL,
+		Identity:      "user-multi",
+		Inputs:        []AudioInput{{Name: "first", Audio: make([]byte, 1280)}, {Name: "second", Audio: make([]byte, 640)}},
+		ChunkMs:       20,
+		Speed:         0,
+		Timeout:       3 * time.Second,
+		TurnDetection: "vad", // 多音频应自动切换为 manual
+		Logf:          t.Logf,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(res.Inputs) != 2 {
+		t.Fatalf("Inputs len = %d, want 2", len(res.Inputs))
+	}
+	if got := res.Inputs[0].Transcripts; len(got) != 1 || got[0] != "text-1" {
+		t.Errorf("input 0 transcripts = %v, want [text-1]", got)
+	}
+	if got := res.Inputs[1].Transcripts; len(got) != 1 || got[0] != "text-2" {
+		t.Errorf("input 1 transcripts = %v, want [text-2]", got)
+	}
+	if strings.Join(res.Transcripts, ",") != "text-1,text-2" {
+		t.Errorf("Transcripts = %v", res.Transcripts)
+	}
+	if res.Inputs[0].AudioBytes != 1280 || res.Inputs[1].AudioBytes != 640 {
+		t.Errorf("input bytes = %d, %d", res.Inputs[0].AudioBytes, res.Inputs[1].AudioBytes)
+	}
+
+	waitState(t, func() bool {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return state.closeCode != 0
+	})
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.commits != 2 {
+		t.Errorf("commit count = %d, want 2", state.commits)
+	}
+	if state.closes != 1 {
+		t.Errorf("session.close count = %d, want 1", state.closes)
+	}
+	if state.closeCode != websocket.CloseNormalClosure {
+		t.Errorf("closeCode = %d, want 1000", state.closeCode)
+	}
+	if strings.Contains(state.rawCreate, "turn_detection") {
+		t.Errorf("multi-audio manual mode should omit turn_detection: %s", state.rawCreate)
+	}
+	wantEvents := []string{"session.create", "input_audio_buffer.append", "input_audio_buffer.append",
+		"input_audio_buffer.commit", "input_audio_buffer.append", "input_audio_buffer.commit", "session.close"}
+	if strings.Join(state.events, ",") != strings.Join(wantEvents, ",") {
+		t.Errorf("upstream event order = %v, want %v", state.events, wantEvents)
+	}
+}
+
+func TestRunMultiInputsFailWithoutClosingSession(t *testing.T) {
+	upstream, state := newMockUpstream(t, mockBehavior{completedOnCommit: true, omitCompletedCommit: 2})
+	wsURL := startProxy(t, upstream)
+
+	_, err := Run(context.Background(), Options{
+		URL:      wsURL,
+		Identity: "user-multi-fail",
+		Inputs:   []AudioInput{{Name: "first", Audio: make([]byte, 640)}, {Name: "second", Audio: make([]byte, 640)}},
+		ChunkMs:  20,
+		Speed:    0,
+		Timeout:  300 * time.Millisecond,
+		Logf:     t.Logf,
+	})
+	if err == nil || !strings.Contains(err.Error(), "timeout waiting for transcription.completed") {
+		t.Fatalf("expected timeout waiting transcript, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "second") {
+		t.Errorf("error should mention failing audio: %v", err)
+	}
+
+	waitState(t, func() bool {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return state.commits == 2
+	})
+	time.Sleep(50 * time.Millisecond)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closes != 0 {
+		t.Errorf("session.close must not be sent when audio fails, got closes=%d", state.closes)
+	}
+}
+
+func TestRunMultiInputsEmptyTranscriptFails(t *testing.T) {
+	upstream, state := newMockUpstream(t, mockBehavior{completedOnCommit: true, emptyTranscriptCommit: 1})
+	wsURL := startProxy(t, upstream)
+
+	_, err := Run(context.Background(), Options{
+		URL:      wsURL,
+		Identity: "user-multi-empty",
+		Inputs:   []AudioInput{{Name: "first", Audio: make([]byte, 640)}, {Name: "second", Audio: make([]byte, 640)}},
+		ChunkMs:  20,
+		Speed:    0,
+		Timeout:  2 * time.Second,
+		Logf:     t.Logf,
+	})
+	if err == nil || !strings.Contains(err.Error(), "text is empty") {
+		t.Fatalf("expected empty transcript error, got %v", err)
+	}
+	waitState(t, func() bool {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return state.commits == 1
+	})
+	time.Sleep(50 * time.Millisecond)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closes != 0 {
+		t.Errorf("session.close must not be sent when audio fails, got closes=%d", state.closes)
+	}
+}
+
+func TestRunRejectMixedFormats(t *testing.T) {
+	_, err := Run(context.Background(), Options{
+		URL:      "ws://127.0.0.1:1/",
+		Identity: "user-mix",
+		Inputs: []AudioInput{
+			{Format: "pcm", Audio: make([]byte, 640)},
+			{Format: "webm", Audio: []byte("x")},
+		},
+		Timeout: time.Second,
+		Logf:    t.Logf,
+	})
+	if err == nil || !strings.Contains(err.Error(), "cannot mix pcm and non-pcm") {
+		t.Fatalf("expected mixed format error, got %v", err)
 	}
 }
 

@@ -119,10 +119,13 @@ func TestConcurrentClientsIsolation(t *testing.T) {
 				audio = buildWAV(1, 16, 16000, pcm)
 			}
 			res, err := realtimeclient.Run(context.Background(), realtimeclient.Options{
-				URL:           proxyURL,
-				Identity:      fmt.Sprintf("user-%d", i),
-				Format:        format,
-				Audio:         audio,
+				URL:      proxyURL,
+				Identity: fmt.Sprintf("user-%d", i),
+				Inputs: []realtimeclient.AudioInput{{
+					Name:   fmt.Sprintf("audio-%d", i),
+					Format: format,
+					Audio:  audio,
+				}},
 				ChunkMs:       20,
 				Speed:         0,
 				Timeout:       10 * time.Second,

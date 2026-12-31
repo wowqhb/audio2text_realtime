@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/wowqhb/audio2text_realtime/internal/realtimeclient"
 )
 
 func buildWAV(channels, bits uint16, rate uint32, pcm []byte) []byte {
@@ -83,10 +85,12 @@ func (m *transcodeMock) snapshot() mockSnapshot {
 	}
 }
 
-func startTranscodeMock(t *testing.T) (*httptest.Server, *transcodeMock) {
+func startTranscodeMock(t *testing.T, completedOnCommit ...bool) (*httptest.Server, *transcodeMock) {
 	t.Helper()
+	respondOnCommit := len(completedOnCommit) > 0 && completedOnCommit[0]
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	m := &transcodeMock{}
+	commits := 0
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Api-Key") != "real-key" {
@@ -140,12 +144,23 @@ func startTranscodeMock(t *testing.T) (*httptest.Server, *transcodeMock) {
 					"type": "session.created", "event_id": "evt_created",
 					"session": map[string]any{"id": "sess-transcode"},
 				})
+			case "input_audio_buffer.commit":
+				commits++
+				if respondOnCommit {
+					write(map[string]any{
+						"type":     "conversation.item.input_audio_transcription.completed",
+						"event_id": fmt.Sprintf("evt_completed_%d", commits), "item_id": fmt.Sprintf("item-%d", commits), "content_index": 0,
+						"transcript": fmt.Sprintf("transcoded text %d", commits),
+					})
+				}
 			case "session.close":
-				write(map[string]any{
-					"type":     "conversation.item.input_audio_transcription.completed",
-					"event_id": "evt_completed", "item_id": "item-1", "content_index": 0,
-					"transcript": "transcoded ok",
-				})
+				if !respondOnCommit {
+					write(map[string]any{
+						"type":     "conversation.item.input_audio_transcription.completed",
+						"event_id": "evt_completed", "item_id": "item-1", "content_index": 0,
+						"transcript": "transcoded ok",
+					})
+				}
 				write(map[string]any{"type": "session.closed", "event_id": "evt_closed"})
 				m.mu.Lock()
 				m.closed = true
@@ -464,5 +479,77 @@ func TestTranscodeManualCommitOrder(t *testing.T) {
 	}
 	if st.audioBytes < 2000 || st.audioBytes > 3500 {
 		t.Fatalf("upstream pcm bytes = %d, want ~2560", st.audioBytes)
+	}
+}
+
+// TestMultiAudioClientTranscodeIntegration 端到端验证：
+// 客户端在一个会话内依次发送多个 WAV 文件，每个文件经代理独立启动的 ffmpeg 转码为 PCM，
+// commit 等待到该音频的文字结果后再发送下一个，全部成功后才发送 session.close。
+func TestMultiAudioClientTranscodeIntegration(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	upstream, mock := startTranscodeMock(t, true)
+	wsURL := startTranscodeProxy(t, upstream, "ffmpeg")
+
+	wav1 := buildWAV(1, 16, 8000, makeSinePCM(8000, 0.08, 440))
+	wav2 := buildWAV(1, 16, 8000, makeSinePCM(8000, 0.08, 880))
+
+	res, err := realtimeclient.Run(context.Background(), realtimeclient.Options{
+		URL:      wsURL,
+		Identity: "user-multi-transcode",
+		Inputs: []realtimeclient.AudioInput{
+			{Name: "one.wav", Format: "wav", Audio: wav1},
+			{Name: "two.wav", Format: "wav", Audio: wav2},
+		},
+		ChunkMs: 20,
+		Speed:   0,
+		Timeout: 10 * time.Second,
+		Logf:    func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(res.Inputs) != 2 {
+		t.Fatalf("Inputs len = %d, want 2", len(res.Inputs))
+	}
+	if got := res.Inputs[0].Transcripts; len(got) != 1 || got[0] != "transcoded text 1" {
+		t.Errorf("input 0 transcripts = %v", got)
+	}
+	if got := res.Inputs[1].Transcripts; len(got) != 1 || got[0] != "transcoded text 2" {
+		t.Errorf("input 1 transcripts = %v", got)
+	}
+
+	st := waitMock(t, mock, func(s mockSnapshot) bool { return s.closed })
+	// 每个 0.08s WAV 转 16kHz PCM 约 2560 字节，两段合计约 5120 字节
+	if st.audioBytes < 4000 || st.audioBytes > 6500 {
+		t.Fatalf("upstream pcm bytes = %d, want ~5120", st.audioBytes)
+	}
+	// 顺序必须为：create, append(音频1)..., commit, append(音频2)..., commit, close
+	commitIdxs := []int{}
+	lastAppendBeforeFirstCommit := -1
+	for i, ev := range st.orders {
+		switch ev {
+		case "input_audio_buffer.commit":
+			commitIdxs = append(commitIdxs, i)
+		case "input_audio_buffer.append":
+			if len(commitIdxs) == 0 {
+				lastAppendBeforeFirstCommit = i
+			}
+		}
+	}
+	if len(commitIdxs) != 2 {
+		t.Fatalf("commit count = %d, orders=%v", len(commitIdxs), st.orders)
+	}
+	if lastAppendBeforeFirstCommit < 0 || lastAppendBeforeFirstCommit > commitIdxs[0] {
+		t.Fatalf("first audio appends should precede first commit: %v", st.orders)
+	}
+	if st.orders[len(st.orders)-1] != "session.close" || st.orders[len(st.orders)-2] != "input_audio_buffer.commit" {
+		t.Fatalf("last events should be commit then session.close: %v", st.orders)
+	}
+	for i := commitIdxs[0] + 1; i < commitIdxs[1]; i++ {
+		if st.orders[i] != "input_audio_buffer.append" {
+			t.Fatalf("between commits expect appends only, got %v", st.orders)
+		}
 	}
 }
